@@ -1,0 +1,756 @@
+services:
+  gllades-bot:
+    image: python:3.12-slim
+    restart: unless-stopped
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /mnt:/host/mnt:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /etc:/host/etc:ro
+    environment:
+      - BOT_NAME=Gllades_bot
+      - BOT_TOKEN=YOUR_BOTFATHER_TOKEN
+      - ALLOWED_USERS=YOUR_TELEGRAM_ID
+      - TARGET_POOLS=Storage,Storage_2
+      - NET_IFACE=eth0
+      - NET_IP=192.168.1.100/24
+      - NET_IPV6=fe80::1/64
+      - NET_MAC=00:11:22:33:44:55
+      - POOL_WARN_PCT=85
+      - CPU_TEMP_WARN=80
+      - DISK_TEMP_WARN=50
+      - CHECK_INTERVAL_SEC=60
+      - UPDATE_CHECK_HOURS=6
+      - ALERT_COOLDOWN_MIN=60
+      - TZ=America/Sao_Paulo
+    command:
+      - python3
+      - -u
+      - -c
+      - |
+        import concurrent.futures, glob, http.client, json, os, re, socket, threading, time, urllib.error, urllib.parse, urllib.request
+
+        BOT_NAME = os.environ.get("BOT_NAME", "Gllades_bot").strip()
+        TOKEN = os.environ["BOT_TOKEN"].strip()
+        ALLOWED_LIST = [x.strip() for x in os.environ.get("ALLOWED_USERS", "").split(",") if x.strip()]
+        ALLOWED = set(ALLOWED_LIST)
+        TARGET_POOLS = [x.strip() for x in os.environ.get("TARGET_POOLS", "Storage,Storage_2").split(",") if x.strip()]
+
+        NET_IFACE = os.environ.get("NET_IFACE", "eth0").strip()
+        NET_IP = os.environ.get("NET_IP", "").strip()
+        NET_IPV6 = os.environ.get("NET_IPV6", "").strip()
+        NET_MAC = os.environ.get("NET_MAC", "").strip()
+
+        POOL_WARN_PCT = float(os.environ.get("POOL_WARN_PCT", "85"))
+        CPU_TEMP_WARN = float(os.environ.get("CPU_TEMP_WARN", "80"))
+        DISK_TEMP_WARN = float(os.environ.get("DISK_TEMP_WARN", "50"))
+        CHECK_INTERVAL_SEC = max(15, int(os.environ.get("CHECK_INTERVAL_SEC", "60")))
+        UPDATE_CHECK_HOURS = max(1, int(os.environ.get("UPDATE_CHECK_HOURS", "6")))
+        ALERT_COOLDOWN_SEC = max(60, int(os.environ.get("ALERT_COOLDOWN_MIN", "60")) * 60)
+
+        API = f"https://api.telegram.org/bot{TOKEN}"
+        PROC = "/host/proc" if os.path.exists("/host/proc/stat") else "/proc"
+        SYS = "/host/sys" if os.path.exists("/host/sys/class") else "/sys"
+        MNT = "/host/mnt" if os.path.exists("/host/mnt") else "/mnt"
+        ETC = "/host/etc" if os.path.exists("/host/etc") else "/etc"
+        DOCKER_SOCK = "/var/run/docker.sock"
+
+        ALERT_STATE = {}
+        STATE_LOCK = threading.Lock()
+        LAST_UPDATE_INFO = {"checked": "Never", "updates": []}
+
+        class UnixHTTPConnection(http.client.HTTPConnection):
+            def __init__(self, path, timeout=10):
+                super().__init__("localhost", timeout=timeout)
+                self.unix_path = path
+
+            def connect(self):
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(self.timeout)
+                sock.connect(self.unix_path)
+                self.sock = sock
+
+        def docker_api(path, timeout=10):
+            if not os.path.exists(DOCKER_SOCK):
+                return None
+            conn = UnixHTTPConnection(DOCKER_SOCK, timeout=timeout)
+            try:
+                conn.request("GET", path)
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                if resp.status >= 400:
+                    return None
+                return json.loads(raw)
+            except Exception:
+                return None
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        def tg(method, data=None, sock_timeout=60):
+            payload = {}
+            for k, v in (data or {}).items():
+                if v is None:
+                    continue
+                payload[k] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+            req = urllib.request.Request(
+                f"{API}/{method}",
+                data=urllib.parse.urlencode(payload).encode("utf-8"),
+            )
+            with urllib.request.urlopen(req, timeout=sock_timeout) as r:
+                return json.loads(r.read().decode("utf-8", errors="replace"))
+
+        def notify_all(text, reply_markup=None):
+            for uid in ALLOWED_LIST:
+                try:
+                    tg("sendMessage", {
+                        "chat_id": uid,
+                        "text": text[:4000],
+                        "disable_web_page_preview": True,
+                        "reply_markup": reply_markup,
+                    }, sock_timeout=20)
+                except Exception as exc:
+                    print(f"[{BOT_NAME}] Alert send error {uid}: {exc}", flush=True)
+
+        def should_fire_alert(key, is_active, signature=""):
+            now = time.monotonic()
+            with STATE_LOCK:
+                prev = ALERT_STATE.get(key)
+                if not is_active:
+                    if prev and prev.get("active"):
+                        ALERT_STATE[key] = {"active": False, "ts": now, "sig": ""}
+                        return "recovered"
+                    return None
+                if not prev or not prev.get("active") or prev.get("sig") != signature or (now - prev.get("ts", 0)) >= ALERT_COOLDOWN_SEC:
+                    ALERT_STATE[key] = {"active": True, "ts": now, "sig": signature}
+                    return "fire"
+                return None
+
+        def read_cpu():
+            with open(f"{PROC}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                parts = f.readline().split()[1:]
+            vals = [float(x) for x in parts]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0.0)
+            total = sum(vals)
+            return total, idle
+
+        def read_cpu_temp():
+            temps = []
+            for p in glob.glob(f"{SYS}/class/thermal/thermal_zone*/temp"):
+                try:
+                    val = float(open(p, "r", encoding="utf-8", errors="ignore").read().strip())
+                    c = val / 1000.0 if val > 200 else val
+                    if 0 < c < 125:
+                        temps.append(c)
+                except Exception:
+                    pass
+            for p in glob.glob(f"{SYS}/class/hwmon/hwmon*/temp*_input"):
+                try:
+                    val = float(open(p, "r", encoding="utf-8", errors="ignore").read().strip())
+                    c = val / 1000.0 if val > 200 else val
+                    if 0 < c < 125:
+                        lbl_file = p.replace("_input", "_label")
+                        lbl = open(lbl_file, "r", encoding="utf-8", errors="ignore").read().strip().lower() if os.path.exists(lbl_file) else ""
+                        if any(k in lbl for k in ("core", "cpu", "tctl", "tdie", "package", "k10temp", "zenpower")):
+                            temps.append(c)
+                except Exception:
+                    pass
+            return max(temps) if temps else None
+
+        def read_mem():
+            info = {}
+            with open(f"{PROC}/meminfo", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if ":" not in line:
+                        continue
+                    k, v = line.split(":", 1)
+                    info[k.strip()] = float(v.strip().split()[0]) * 1024.0
+            total = info.get("MemTotal", 0.0)
+            avail = info.get("MemAvailable", info.get("MemFree", 0.0))
+            used = max(0.0, total - avail)
+            pct = (used / total * 100.0) if total > 0 else 0.0
+            return used, total, pct
+
+        def read_net_detail():
+            with open(f"{PROC}/net/dev", "r", encoding="utf-8", errors="ignore") as f:
+                lines = f.readlines()[2:]
+
+            parsed = {}
+            for line in lines:
+                if ":" not in line:
+                    continue
+                iface, rest = line.split(":", 1)
+                iface = iface.strip()
+                cols = rest.split()
+                if len(cols) >= 12:
+                    parsed[iface] = {
+                        "rx_bytes": int(cols[0]),
+                        "rx_pkts": int(cols[1]),
+                        "rx_errs": int(cols[2]),
+                        "rx_drop": int(cols[3]),
+                        "tx_bytes": int(cols[8]),
+                        "tx_pkts": int(cols[9]),
+                        "tx_errs": int(cols[10]),
+                        "tx_drop": int(cols[11]),
+                    }
+
+            chosen = NET_IFACE if NET_IFACE in parsed else None
+            if not chosen:
+                for iface in parsed:
+                    if iface != "lo" and not iface.startswith(("veth", "docker", "br-", "cni", "virbr")):
+                        chosen = iface
+                        break
+
+            if chosen and chosen in parsed:
+                return chosen, parsed[chosen]
+
+            return NET_IFACE or "n/a", {
+                "rx_bytes": 0, "rx_pkts": 0, "rx_errs": 0, "rx_drop": 0,
+                "tx_bytes": 0, "tx_pkts": 0, "tx_errs": 0, "tx_drop": 0,
+            }
+
+        def read_uptime_str():
+            with open(f"{PROC}/uptime", "r", encoding="utf-8", errors="ignore") as f:
+                sec = int(float(f.readline().split()[0]))
+            days = sec // 86400
+            h = (sec % 86400) // 3600
+            m = (sec % 3600) // 60
+            return f"{days}d {h}h {m}m" if days > 0 else f"{h}h {m}m"
+
+        def find_pool_path(pool_name):
+            candidates = [
+                os.path.join(MNT, pool_name),
+                f"/mnt/{pool_name}",
+            ]
+            for c in candidates:
+                if os.path.exists(c):
+                    return c
+            if os.path.exists(MNT):
+                try:
+                    for entry in os.scandir(MNT):
+                        if entry.is_dir():
+                            sub = os.path.join(entry.path, pool_name)
+                            if os.path.exists(sub):
+                                return sub
+                except Exception:
+                    pass
+            return None
+
+        def read_storage_pools():
+            pools = []
+            for name in TARGET_POOLS:
+                p = find_pool_path(name)
+                if not p:
+                    pools.append({"name": name, "ok": False, "free": 0.0, "total": 0.0, "used": 0.0, "pct": 0.0})
+                    continue
+                try:
+                    st = os.statvfs(p)
+                    total_b = float(st.f_blocks) * float(st.f_frsize)
+                    free_b = float(st.f_bavail) * float(st.f_frsize)
+                    used_b = max(0.0, total_b - free_b)
+                    pct = (used_b / total_b * 100.0) if total_b > 0 else 0.0
+                    pools.append({"name": name, "ok": True, "free": free_b, "total": total_b, "used": used_b, "pct": pct})
+                except Exception:
+                    pools.append({"name": name, "ok": False, "free": 0.0, "total": 0.0, "used": 0.0, "pct": 0.0})
+            return pools
+
+        def read_disks():
+            disks = []
+            try:
+                for dev_path in sorted(glob.glob(f"{SYS}/block/*")):
+                    dname = os.path.basename(dev_path)
+                    if not dname or dname.startswith(("loop", "zram", "sr", "fd", "dm-", "md")):
+                        continue
+                    if not os.path.exists(f"{dev_path}/device"):
+                        continue
+
+                    rota_path = f"{dev_path}/queue/rotational"
+                    dtype = "DISK"
+                    if os.path.exists(rota_path):
+                        rval = open(rota_path, "r", encoding="utf-8", errors="ignore").read().strip()
+                        dtype = "HDD" if rval == "1" else ("SSD" if rval == "0" else "DISK")
+
+                    size_str = "?"
+                    sz_path = f"{dev_path}/size"
+                    if os.path.exists(sz_path):
+                        sectors = float(open(sz_path, "r", encoding="utf-8", errors="ignore").read().strip() or 0)
+                        b = sectors * 512.0
+                        for u in ["B", "KB", "MB", "GB", "TB"]:
+                            if b < 1024 or u == "TB":
+                                size_str = f"{b:.1f} {u}" if u != "B" else f"{int(b)} {u}"
+                                break
+                            b /= 1024.0
+
+                    temp_c = None
+                    for hp in glob.glob(f"{dev_path}/device/hwmon/hwmon*/temp*_input"):
+                        try:
+                            val = float(open(hp, "r", encoding="utf-8", errors="ignore").read().strip())
+                            c = val / 1000.0 if val > 200 else val
+                            if 0 < c < 100:
+                                temp_c = c
+                                break
+                        except Exception:
+                            pass
+
+                    state = "ONLINE"
+                    st_file = f"{dev_path}/device/state"
+                    if os.path.exists(st_file):
+                        raw_st = open(st_file, "r", encoding="utf-8", errors="ignore").read().strip().lower()
+                        if any(w in raw_st for w in ("offline", "fail", "block")):
+                            state = "ALERT"
+
+                    disks.append({"name": dname, "dtype": dtype, "size": size_str, "temp": temp_c, "state": state})
+            except Exception:
+                pass
+            return disks
+
+        def fetch_container_ram(cid):
+            stats = docker_api(f"/containers/{cid}/stats?stream=false", timeout=5)
+            if not isinstance(stats, dict):
+                return None
+            mem = stats.get("memory_stats") or {}
+            usage = float(mem.get("usage") or 0)
+            if usage <= 0:
+                return None
+            sub = mem.get("stats") or {}
+            inactive = float(sub.get("inactive_file") or sub.get("cache") or 0)
+            return max(0.0, usage - inactive)
+
+        def read_apps_status(with_mem=False):
+            containers = docker_api("/containers/json?all=true")
+            if containers is None:
+                return None
+            apps = []
+            for c in containers:
+                cid = c.get("Id") or ""
+                names = c.get("Names") or []
+                cname = (names[0].lstrip("/") if names else cid[:12])
+                state = (c.get("State") or "unknown").lower()
+                status = c.get("Status") or ""
+                image = c.get("Image") or ""
+                image_id = c.get("ImageID") or ""
+                is_err = False
+                if state in ("dead", "restarting"):
+                    is_err = True
+                elif state == "exited":
+                    m = re.search(r"Exited \((\d+)\)", status)
+                    code = int(m.group(1)) if m else 1
+                    if code != 0:
+                        is_err = True
+                elif "unhealthy" in status.lower():
+                    is_err = True
+                apps.append({
+                    "id": cid,
+                    "name": cname,
+                    "state": state,
+                    "status": status,
+                    "image": image,
+                    "image_id": image_id,
+                    "error": is_err,
+                    "mem_bytes": None,
+                })
+
+            if with_mem:
+                running_apps = [a for a in apps if a["state"] == "running" and a["id"]]
+                if running_apps:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                        fut_map = {pool.submit(fetch_container_ram, a["id"]): a for a in running_apps}
+                        for fut in concurrent.futures.as_completed(fut_map):
+                            app_obj = fut_map[fut]
+                            try:
+                                app_obj["mem_bytes"] = fut.result()
+                            except Exception:
+                                app_obj["mem_bytes"] = None
+
+            apps.sort(key=lambda x: x["name"])
+            return apps
+
+        def get_remote_digest(image_ref):
+            ref = image_ref.split("@")[0].strip()
+            if not ref or ref.startswith("sha256:"):
+                return None
+            if ":" in ref.split("/")[-1]:
+                repo_part, tag = ref.rsplit(":", 1)
+            else:
+                repo_part, tag = ref, "latest"
+
+            parts = repo_part.split("/")
+            if "." in parts[0] or ":" in parts[0]:
+                registry = parts[0]
+                repo = "/".join(parts[1:])
+            else:
+                registry = "registry-1.docker.io"
+                repo = repo_part if "/" in repo_part else f"library/{repo_part}"
+
+            try:
+                if registry == "registry-1.docker.io":
+                    tok_url = f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+                    tok_data = json.loads(urllib.request.urlopen(tok_url, timeout=10).read().decode("utf-8"))
+                    token = tok_data.get("token")
+                    man_url = f"https://registry-1.docker.io/v2/{repo}/manifests/{tag}"
+                elif registry == "ghcr.io":
+                    tok_url = f"https://ghcr.io/token?scope=repository:{repo}:pull"
+                    tok_data = json.loads(urllib.request.urlopen(tok_url, timeout=10).read().decode("utf-8"))
+                    token = tok_data.get("token")
+                    man_url = f"https://ghcr.io/v2/{repo}/manifests/{tag}"
+                else:
+                    return None
+
+                req = urllib.request.Request(
+                    man_url,
+                    method="HEAD",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.headers.get("Docker-Content-Digest")
+            except Exception:
+                return None
+
+        def read_truenas_version():
+            for p in (f"{ETC}/version", f"{ETC}/os-release"):
+                if os.path.exists(p):
+                    try:
+                        txt = open(p, "r", encoding="utf-8", errors="ignore").read().strip()
+                        if p.endswith("version") and txt:
+                            return txt.splitlines()[0].strip()
+                        m = re.search(r'PRETTY_NAME="?([^"\n]+)"?', txt)
+                        if m:
+                            return m.group(1).strip()
+                    except Exception:
+                        pass
+            return None
+
+        def check_updates_now():
+            updates = []
+            apps = read_apps_status(with_mem=False) or []
+            checked_images = {}
+            for app in apps:
+                img = app["image"]
+                if not img:
+                    continue
+                if img not in checked_images:
+                    local_info = docker_api(f"/images/{urllib.parse.quote(img, safe='')}/json") or {}
+                    repo_digests = local_info.get("RepoDigests") or []
+                    local_digests = {d.split("@", 1)[1] for d in repo_digests if "@" in d}
+                    remote_digest = get_remote_digest(img)
+                    has_upd = bool(remote_digest and local_digests and remote_digest not in local_digests)
+                    checked_images[img] = has_upd
+                if checked_images[img]:
+                    updates.append(f"📦 App '{app['name']}' ({img})")
+
+            cur_ver = read_truenas_version()
+            if cur_ver:
+                m_cur = re.search(r"(\d{2}\.\d{2}(?:\.\d+)+)", cur_ver)
+                if m_cur:
+                    cur_num = m_cur.group(1)
+                    try:
+                        req = urllib.request.Request(
+                            "https://api.github.com/repos/truenas/middleware/releases/latest",
+                            headers={"User-Agent": "GlladesBot"},
+                        )
+                        rel = json.loads(urllib.request.urlopen(req, timeout=10).read().decode("utf-8"))
+                        tag = (rel.get("tag_name") or "").strip()
+                        m_rel = re.search(r"(\d{2}\.\d{2}(?:\.\d+)+)", tag)
+                        if m_rel and m_rel.group(1) != cur_num:
+                            updates.append(f"🖥️ TrueNAS SCALE: installed {cur_num} → available {m_rel.group(1)}")
+                    except Exception:
+                        pass
+
+            LAST_UPDATE_INFO["checked"] = time.strftime("%m/%d %H:%M")
+            LAST_UPDATE_INFO["updates"] = updates
+            return updates
+
+        def fmt_bytes_auto(b):
+            b = float(b or 0)
+            for u in ["B", "KB", "MB", "GB", "TB"]:
+                if b < 1024 or u == "TB":
+                    return f"{b:.1f} {u}" if u not in ("B", "KB") else f"{int(b)} {u}"
+                b /= 1024.0
+
+        def fmt_rate(bps):
+            bps = max(0.0, float(bps))
+            for u in ["B/s", "KB/s", "MB/s", "GB/s"]:
+                if bps < 1024 or u == "GB/s":
+                    return f"{bps:.1f} {u}" if u != "B/s" else f"{int(bps)} B/s"
+                bps /= 1024.0
+
+        def bar(pct, w=10):
+            pct = max(0.0, min(100.0, pct))
+            n = int(round((pct / 100.0) * w))
+            return "▓" * n + "░" * (w - n)
+
+        def build_network_block(iface, d1, d2, dt):
+            dl_rate = (d2["rx_bytes"] - d1["rx_bytes"]) / dt
+            ul_rate = (d2["tx_bytes"] - d1["tx_bytes"]) / dt
+            lines = [
+                "🌐 Network Details:",
+                f"  • Interface: {iface}",
+                f"  • IPv4: {NET_IP or 'N/A'}",
+                f"  • IPv6: {NET_IPV6 or 'N/A'}",
+                f"  • MAC: {NET_MAC or 'N/A'}",
+                f"  • Speed: ⬇️ {fmt_rate(dl_rate)}  |  ⬆️ {fmt_rate(ul_rate)}",
+                f"  • Total Traffic: ⬇️ {fmt_bytes_auto(d2['rx_bytes'])}  |  ⬆️ {fmt_bytes_auto(d2['tx_bytes'])}",
+                f"  • Packets: RX {d2['rx_pkts']}  |  TX {d2['tx_pkts']}",
+                f"  • Errors/Drop: RX {d2['rx_errs']}/{d2['rx_drop']}  |  TX {d2['tx_errs']}/{d2['tx_drop']}",
+            ]
+            return "\n".join(lines), dl_rate, ul_rate
+
+        def main_keyboard(mode="full"):
+            return {
+                "inline_keyboard": [
+                    [
+                        {"text": "🔄 Refresh", "callback_data": f"mon|{mode}"},
+                        {"text": "📊 All", "callback_data": "mon|full"},
+                        {"text": "🌐 Network", "callback_data": "mon|net"},
+                    ],
+                    [
+                        {"text": "🗄️ Pools", "callback_data": "mon|pools"},
+                        {"text": "💾 Disks", "callback_data": "mon|disks"},
+                        {"text": "🐳 Apps", "callback_data": "mon|apps"},
+                    ],
+                    [
+                        {"text": "⬆️ Check Updates", "callback_data": "mon|updates"},
+                    ],
+                ]
+            }
+
+        def collect_stats(mode="full"):
+            t1, i1 = read_cpu()
+            iface, d1 = read_net_detail()
+            ts1 = time.monotonic()
+            time.sleep(0.8)
+            t2, i2 = read_cpu()
+            iface, d2 = read_net_detail()
+            dt = max(0.2, time.monotonic() - ts1)
+
+            dt_total = max(1e-6, t2 - t1)
+            dt_idle = max(0.0, i2 - i1)
+            cpu_pct = max(0.0, min(100.0, (1.0 - (dt_idle / dt_total)) * 100.0))
+
+            temp_c = read_cpu_temp()
+            temp_txt = f"{temp_c:.1f}°C" if temp_c is not None else "N/A"
+            used_b, total_b, ram_pct = read_mem()
+            up_str = read_uptime_str()
+            pools = read_storage_pools()
+            disks = read_disks()
+            net_block, dl_rate, ul_rate = build_network_block(iface, d1, d2, dt)
+
+            lines = [
+                f"✨ {BOT_NAME} — TrueNAS SCALE (🟢 Online)",
+                f"⏱️ Uptime: {up_str}  |  🌡️ CPU: {temp_txt}",
+                "",
+                f"⚙️ CPU: {bar(cpu_pct)} {cpu_pct:.1f}%",
+                f"🧠 RAM: {bar(ram_pct)} {ram_pct:.1f}% ({fmt_bytes_auto(used_b)} / {fmt_bytes_auto(total_b)})",
+            ]
+
+            if mode == "net":
+                lines.append("")
+                lines.append(net_block)
+            else:
+                lines.append(f"🌐 Network ({iface}): ⬇️ {fmt_rate(dl_rate)}  |  ⬆️ {fmt_rate(ul_rate)}")
+
+            if mode in ("full", "pools"):
+                lines.append("")
+                lines.append("🗄️ Pools:")
+                for p in pools:
+                    if not p["ok"]:
+                        lines.append(f"  ⚠️ {p['name']} — path not found")
+                    else:
+                        p_ico = "🚨" if p["pct"] >= POOL_WARN_PCT else "✅"
+                        lines.append(
+                            f"  {p_ico} {p['name']} — {p['pct']:.1f}% used | Free: {fmt_bytes_auto(p['free'])} / {fmt_bytes_auto(p['total'])}"
+                        )
+
+            if mode in ("full", "disks"):
+                lines.append("")
+                lines.append("💾 Disks / Drives:")
+                if not disks:
+                    lines.append("  • No drives detected")
+                else:
+                    for d in disks[:12]:
+                        hot = d["temp"] is not None and d["temp"] >= DISK_TEMP_WARN
+                        d_icon = "🚨" if (d["state"] == "ALERT" or hot) else "💾"
+                        t_str = f"{d['temp']:.0f}°C" if d["temp"] is not None else "--°C"
+                        lines.append(
+                            f"  {d_icon} /dev/{d['name']} [{d['dtype']}] — {d['size']} | 🌡️ {t_str} | {d['state']}"
+                        )
+
+            if mode in ("full", "apps"):
+                apps = read_apps_status(with_mem=True)
+                lines.append("")
+                lines.append("🐳 Apps / Containers:")
+                if apps is None:
+                    lines.append("  • Docker socket not mounted (/var/run/docker.sock)")
+                elif not apps:
+                    lines.append("  • No containers found")
+                else:
+                    total_apps_ram = sum(a["mem_bytes"] for a in apps if a.get("mem_bytes"))
+                    if total_apps_ram > 0:
+                        lines.append(f"  📊 Total Apps RAM: {fmt_bytes_auto(total_apps_ram)}")
+                    for a in apps[:20]:
+                        a_ico = "🚨" if a["error"] else ("🟢" if a["state"] == "running" else "⏸️")
+                        ram_txt = f" | 🧠 {fmt_bytes_auto(a['mem_bytes'])}" if a.get("mem_bytes") is not None else ""
+                        lines.append(f"  {a_ico} {a['name']} — {a['state']}{ram_txt}")
+
+            return "\n".join(lines), main_keyboard(mode)
+
+        def alert_watcher_loop():
+            last_upd_ts = 0.0
+            time.sleep(10)
+            while True:
+                try:
+                    for p in read_storage_pools():
+                        if not p["ok"]:
+                            continue
+                        is_full = p["pct"] >= POOL_WARN_PCT
+                        ev = should_fire_alert(f"pool:{p['name']}", is_full, f"{int(p['pct'])}")
+                        if ev == "fire":
+                            notify_all(
+                                f"🚨 STORAGE ALERT — {BOT_NAME}\n\n"
+                                f"🗄️ Pool: {p['name']}\n"
+                                f"📊 Current usage: {p['pct']:.1f}% (threshold: {POOL_WARN_PCT:.0f}%)\n"
+                                f"💾 Free: {fmt_bytes_auto(p['free'])} of {fmt_bytes_auto(p['total'])}",
+                                main_keyboard("pools"),
+                            )
+                        elif ev == "recovered":
+                            notify_all(
+                                f"✅ Pool {p['name']} is back below {POOL_WARN_PCT:.0f}% ({p['pct']:.1f}% used).",
+                                main_keyboard("pools"),
+                            )
+
+                    cpu_t = read_cpu_temp()
+                    if cpu_t is not None:
+                        ev = should_fire_alert("temp:cpu", cpu_t >= CPU_TEMP_WARN, f"{int(cpu_t)}")
+                        if ev == "fire":
+                            notify_all(
+                                f"🔥 HIGH CPU TEMPERATURE ALERT — {BOT_NAME}\n\n"
+                                f"🌡️ Current temperature: {cpu_t:.1f}°C (threshold: {CPU_TEMP_WARN:.0f}°C)",
+                                main_keyboard("full"),
+                            )
+                        elif ev == "recovered":
+                            notify_all(f"✅ CPU temperature back to normal: {cpu_t:.1f}°C.")
+
+                    for d in read_disks():
+                        dt = d.get("temp")
+                        if dt is not None:
+                            ev = should_fire_alert(f"temp:disk:{d['name']}", dt >= DISK_TEMP_WARN, f"{int(dt)}")
+                            if ev == "fire":
+                                notify_all(
+                                    f"🔥 HIGH DRIVE TEMPERATURE ALERT — {BOT_NAME}\n\n"
+                                    f"💾 Drive: /dev/{d['name']} [{d['dtype']}]\n"
+                                    f"🌡️ Current temperature: {dt:.1f}°C (threshold: {DISK_TEMP_WARN:.0f}°C)",
+                                    main_keyboard("disks"),
+                                )
+                            elif ev == "recovered":
+                                notify_all(f"✅ Drive /dev/{d['name']} temperature back to normal: {dt:.1f}°C.")
+
+                    apps = read_apps_status(with_mem=False)
+                    if apps is not None:
+                        for a in apps:
+                            ev = should_fire_alert(f"app:{a['name']}", a["error"], f"{a['state']}:{a['status']}")
+                            if ev == "fire":
+                                notify_all(
+                                    f"🚨 APP ERROR ALERT — {BOT_NAME}\n\n"
+                                    f"🐳 App/Container: {a['name']}\n"
+                                    f"⚠️ State: {a['state']} ({a['status']})",
+                                    main_keyboard("apps"),
+                                )
+                            elif ev == "recovered":
+                                notify_all(
+                                    f"✅ App '{a['name']}' recovered ({a['status']}).",
+                                    main_keyboard("apps"),
+                                )
+
+                    now_m = time.monotonic()
+                    if (now_m - last_upd_ts) >= (UPDATE_CHECK_HOURS * 3600):
+                        last_upd_ts = now_m
+                        upds = check_updates_now()
+                        sig = "|".join(sorted(upds))
+                        ev = should_fire_alert("updates:all", bool(upds), sig)
+                        if ev == "fire":
+                            lines = [f"⬆️ UPDATES AVAILABLE — {BOT_NAME}\n"] + [f"• {u}" for u in upds]
+                            notify_all("\n".join(lines), main_keyboard("apps"))
+
+                except Exception as exc:
+                    print(f"[{BOT_NAME}] Alert watcher error: {exc}", flush=True)
+
+                time.sleep(CHECK_INTERVAL_SEC)
+
+        threading.Thread(target=alert_watcher_loop, daemon=True).start()
+        print(f"{BOT_NAME} started with active alerts and per-app RAM monitoring!", flush=True)
+
+        offset = 0
+        while True:
+            try:
+                res = tg("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]}, sock_timeout=60)
+                for upd in res.get("result", []):
+                    offset = upd["update_id"] + 1
+
+                    cb = upd.get("callback_query")
+                    if cb:
+                        uid = str((cb.get("from") or {}).get("id", ""))
+                        cb_id = cb.get("id")
+                        msg = cb.get("message") or {}
+                        chat_id = (msg.get("chat") or {}).get("id")
+                        msg_id = msg.get("message_id")
+                        if ALLOWED and uid not in ALLOWED:
+                            tg("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Unauthorized access.", "show_alert": True})
+                            continue
+                        data_str = cb.get("data") or ""
+                        if data_str == "mon|updates":
+                            tg("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Checking for updates..."})
+                            upds = check_updates_now()
+                            if upds:
+                                txt = f"⬆️ Updates found ({LAST_UPDATE_INFO['checked']}):\n\n" + "\n".join(f"• {u}" for u in upds)
+                            else:
+                                txt = f"✅ Everything is up to date! (checked at {LAST_UPDATE_INFO['checked']})"
+                            if chat_id and msg_id:
+                                try:
+                                    tg("editMessageText", {"chat_id": chat_id, "message_id": msg_id, "text": txt, "reply_markup": main_keyboard("full")})
+                                except Exception:
+                                    pass
+                        elif data_str.startswith("mon|"):
+                            mode = data_str.split("|", 1)[1]
+                            valid_mode = mode if mode in ("full", "pools", "disks", "net", "apps") else "full"
+                            txt, kb = collect_stats(valid_mode)
+                            tg("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Refreshed!"})
+                            if chat_id and msg_id:
+                                try:
+                                    tg("editMessageText", {"chat_id": chat_id, "message_id": msg_id, "text": txt, "reply_markup": kb})
+                                except Exception:
+                                    pass
+                        continue
+
+                    msg = upd.get("message") or {}
+                    uid = str((msg.get("from") or {}).get("id", ""))
+                    chat_id = (msg.get("chat") or {}).get("id")
+                    text = (msg.get("text") or "").strip()
+                    if not chat_id:
+                        continue
+                    if ALLOWED and uid not in ALLOWED:
+                        tg("sendMessage", {"chat_id": chat_id, "text": "Unauthorized access."})
+                        continue
+                    if text in ("/start", "/server", "/status"):
+                        txt, kb = collect_stats("full")
+                        tg("sendMessage", {"chat_id": chat_id, "text": txt, "reply_markup": kb})
+                    elif text == "/apps":
+                        txt, kb = collect_stats("apps")
+                        tg("sendMessage", {"chat_id": chat_id, "text": txt, "reply_markup": kb})
+                    elif text == "/updates":
+                        upds = check_updates_now()
+                        txt = (
+                            f"⬆️ Available updates ({LAST_UPDATE_INFO['checked']}):\n\n" + "\n".join(f"• {u}" for u in upds)
+                            if upds else f"✅ No pending updates ({LAST_UPDATE_INFO['checked']})."
+                        )
+                        tg("sendMessage", {"chat_id": chat_id, "text": txt, "reply_markup": main_keyboard("full")})
+                    elif text:
+                        tg("sendMessage", {"chat_id": chat_id, "text": f"I am {BOT_NAME}! Use /server, /apps, or /updates.", "reply_markup": main_keyboard("full")})
+            except Exception as e:
+                print(f"Loop error: {e}", flush=True)
+                time.sleep(5)
