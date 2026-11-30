@@ -148,6 +148,12 @@ Open a chat with your bot on Telegram and send `/start`:
 | `UPDATE_CHECK_HOURS` | `6` | Interval in hours between automatic update checks |
 | `ALERT_COOLDOWN_MIN` | `60` | Minimum minutes before repeating an active alert |
 
+<img width="768" height="1376" alt="image" src="https://github.com/user-attachments/assets/59d43cda-a120-4c58-a2b1-24cc8568f23a" />
+
+<img width="768" height="1376" alt="image" src="https://github.com/user-attachments/assets/adf55496-2d37-4ca7-b2b1-4c30ce0783df" />
+
+<img width="768" height="1376" alt="image" src="https://github.com/user-attachments/assets/349cdc1c-04e3-473b-b2b6-0a1ba11ca16a" />
+
 _____________________________________________________________________________________________________________
 # 🤖 Gllades — Bot de Monitoramento TrueNAS SCALE & Docker no Telegram
 
